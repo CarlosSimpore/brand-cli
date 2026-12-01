@@ -9,12 +9,15 @@ use clap::Parser;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 use crate::cli::{Cli, Commands, WatchFocus};
 use crate::runner::{
     confirm_extract_idea, ensure_claude_available, parse_extracted_idea, parse_next_pack,
-    parse_watch_proposals, prompt_watch_selection, resolve_media_command, run_agy_generate_image,
-    run_claude_continue_extract, run_claude_interactive, run_claude_next, run_claude_watch,
+    parse_watch_proposals, prompt_watch_selection, resolve_media_command,
+    run_agy_generate_image_with_retry, run_claude_continue_extract, run_claude_interactive,
+    run_claude_next, run_claude_watch,
 };
 use crate::storage::{
     AssetRenderStatus, BrandPaths, DraftManifest, Idea, IdeaStatus, ManifestAsset, Pillar,
@@ -467,6 +470,7 @@ fn render_manifest_assets(
         .count();
 
     let mut current_idx = 0usize;
+    let mut made_agy_call = false;
     for asset in &mut manifest.assets {
         if let Some(target_file) = only
             && asset.filename != target_file
@@ -485,13 +489,19 @@ fn render_manifest_assets(
             continue;
         }
 
+        if made_agy_call {
+            eprintln!("Pause anti rate-limit (3s)...");
+            thread::sleep(Duration::from_secs(3));
+        }
+        made_agy_call = true;
+
         eprintln!(
             "[{}/{}] Génération via {} ({}) : assets/{}...",
             current_idx, targets_total, media_cfg.command, media_cfg.model, asset.filename
         );
 
         let prompt = build_agy_image_prompt(asset, &output_path, &media_cfg.subagent_model);
-        match run_agy_generate_image(
+        match run_agy_generate_image_with_retry(
             &media_bin,
             &media_cfg,
             draft_dir,

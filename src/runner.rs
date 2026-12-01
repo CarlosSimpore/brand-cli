@@ -194,6 +194,72 @@ pub fn run_claude_next(
     extract_stdout_or_err(output, "claude -p (next)")
 }
 
+pub fn run_agy_generate_image_with_retry(
+    media_bin: &Path,
+    media_cfg: &MediaConfig,
+    working_dir: &Path,
+    assets_dir: &Path,
+    prompt: &str,
+    output_path: &Path,
+) -> Result<()> {
+    run_agy_generate_image_with_retry_delay(
+        media_bin,
+        media_cfg,
+        working_dir,
+        assets_dir,
+        prompt,
+        output_path,
+        Duration::from_secs(5),
+    )
+}
+
+pub fn run_agy_generate_image_with_retry_delay(
+    media_bin: &Path,
+    media_cfg: &MediaConfig,
+    working_dir: &Path,
+    assets_dir: &Path,
+    prompt: &str,
+    output_path: &Path,
+    retry_delay: Duration,
+) -> Result<()> {
+    match run_agy_generate_image(
+        media_bin,
+        media_cfg,
+        working_dir,
+        assets_dir,
+        prompt,
+        output_path,
+    ) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            eprintln!(
+                "Avertissement (1er essai échoué pour {}) : {:#}",
+                output_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("asset"),
+                first_err
+            );
+            if !retry_delay.is_zero() {
+                eprintln!(
+                    "Nouvelle tentative automatique dans {}s...",
+                    retry_delay.as_secs()
+                );
+                thread::sleep(retry_delay);
+            }
+            run_agy_generate_image(
+                media_bin,
+                media_cfg,
+                working_dir,
+                assets_dir,
+                prompt,
+                output_path,
+            )
+            .with_context(|| format!("Échec après 2 tentatives (1er essai: {:#})", first_err))
+        }
+    }
+}
+
 pub fn run_agy_generate_image(
     media_bin: &Path,
     media_cfg: &MediaConfig,
@@ -204,6 +270,8 @@ pub fn run_agy_generate_image(
 ) -> Result<()> {
     fs::create_dir_all(assets_dir)
         .with_context(|| format!("Impossible de créer {}", assets_dir.display()))?;
+
+    let before_files = snapshot_dir_files(assets_dir)?;
 
     let mut cmd = Command::new(media_bin);
     cmd.current_dir(working_dir)
@@ -246,24 +314,140 @@ pub fn run_agy_generate_image(
     let output = child.wait_with_output()?;
     let stdout_text = extract_stdout_or_err(output, &media_cfg.command)?;
 
+    let target_ready = output_path.is_file() && fs::metadata(output_path)?.len() > 0;
+    if !target_ready && let Some(found) = promote_new_image_from_dir(&before_files, assets_dir, output_path)? {
+        eprintln!(
+            "Image alternative détectée dans assets/ ({}) et renommée vers {}.",
+            found.display(),
+            output_path.display()
+        );
+    }
+
     if !output_path.is_file() {
+        let diag = extract_agy_response_snippet(&stdout_text, 800);
         bail!(
             "{} n'a pas créé le fichier attendu {} (réponse: {})",
             media_cfg.command,
             output_path.display(),
-            snippet(&stdout_text, 160)
+            diag
         );
     }
 
     let file_len = fs::metadata(output_path)?.len();
     if file_len == 0 {
+        let diag = extract_agy_response_snippet(&stdout_text, 800);
         bail!(
-            "Le fichier généré {} est vide (0 octet)",
-            output_path.display()
+            "Le fichier généré {} est vide (0 octet) (réponse: {})",
+            output_path.display(),
+            diag
         );
     }
 
     Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct AgyCliOutput {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    response: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+pub fn extract_agy_response_snippet(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = serde_json::from_str::<AgyCliOutput>(trimmed) {
+        if let Some(resp) = parsed.response.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let status_prefix = parsed
+                .status
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("[status={}] ", s))
+                .unwrap_or_default();
+            return snippet(&format!("{}{}", status_prefix, resp), max_chars);
+        }
+        if let Some(err) = parsed.error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return snippet(err, max_chars);
+        }
+    }
+
+    snippet(trimmed, max_chars)
+}
+
+fn snapshot_dir_files(dir: &Path) -> Result<HashSet<PathBuf>> {
+    let mut files = HashSet::new();
+    if !dir.exists() {
+        return Ok(files);
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_file() {
+            files.insert(path);
+        }
+    }
+    Ok(files)
+}
+
+pub fn promote_new_image_from_dir(
+    before_files: &HashSet<PathBuf>,
+    assets_dir: &Path,
+    output_path: &Path,
+) -> Result<Option<PathBuf>> {
+    if !assets_dir.exists() {
+        return Ok(None);
+    }
+
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(assets_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path == output_path || before_files.contains(&path) || !path.is_file() {
+            continue;
+        }
+        if !is_supported_image_ext(&path) {
+            continue;
+        }
+        let meta = fs::metadata(&path)?;
+        if meta.len() == 0 {
+            continue;
+        }
+        let modified = meta.modified().ok();
+        candidates.push((modified, path));
+    }
+
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let chosen = candidates.remove(0).1;
+
+    if output_path.exists() {
+        let _ = fs::remove_file(output_path);
+    }
+    fs::rename(&chosen, output_path).with_context(|| {
+        format!(
+            "Impossible de renommer {} vers {}",
+            chosen.display(),
+            output_path.display()
+        )
+    })?;
+
+    Ok(Some(chosen))
+}
+
+fn is_supported_image_ext(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp"
+    )
 }
 
 fn snippet(s: &str, max_chars: usize) -> String {
@@ -281,17 +465,18 @@ fn extract_stdout_or_err(output: Output, label: &str) -> Result<String> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let details = if !stderr.trim().is_empty() {
+        let raw_details = if !stderr.trim().is_empty() {
             stderr.trim()
         } else {
             stdout.trim()
         };
+        let details = extract_agy_response_snippet(raw_details, 800);
         bail!(
             "{} a échoué ({}): {}",
             label,
             output.status,
             if details.is_empty() {
-                "aucun détail"
+                "aucun détail".to_string()
             } else {
                 details
             }
@@ -531,6 +716,130 @@ pub fn parse_watch_selection(input: &str, max: usize) -> Result<Vec<usize>> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static RUNNER_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    struct RunnerTempDir {
+        path: PathBuf,
+    }
+
+    impl RunnerTempDir {
+        fn new(label: &str) -> Self {
+            let n = RUNNER_TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let path = std::env::temp_dir().join(format!(
+                "brand-cli-runner-test-{}-{}-{}",
+                label,
+                std::process::id(),
+                n
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create runner test dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for RunnerTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn extract_agy_response_snippet_preserves_up_to_800_chars() {
+        let long_msg = format!(
+            "Unable to generate image because of rate limit quota exceeded: {}",
+            "x".repeat(400)
+        );
+        let raw_json = serde_json::json!({
+            "conversation_id": "4327c7a7-0187-4be3-b367-447b9113f3e0",
+            "status": "SUCCESS",
+            "response": long_msg
+        })
+        .to_string();
+
+        let extracted = extract_agy_response_snippet(&raw_json, 800);
+        assert!(extracted.contains("[status=SUCCESS]"));
+        assert!(extracted.contains("rate limit quota exceeded"));
+        assert!(extracted.chars().count() > 400);
+        assert!(extracted.chars().count() <= 800);
+    }
+
+    #[test]
+    fn promote_new_image_from_dir_renames_alternative_image() {
+        let tmp = RunnerTempDir::new("alt-img");
+        let assets_dir = tmp.path.join("assets");
+        fs::create_dir_all(&assets_dir).unwrap();
+
+        let existing = assets_dir.join("01_linkedin_main.png");
+        fs::write(&existing, b"existing-png").unwrap();
+
+        let before = snapshot_dir_files(&assets_dir).unwrap();
+        let alt_file = assets_dir.join("generated_neon_99.webp");
+        fs::write(&alt_file, b"new-webp-bytes").unwrap();
+
+        let expected = assets_dir.join("02_facebook_main.png");
+        let promoted = promote_new_image_from_dir(&before, &assets_dir, &expected).unwrap();
+        assert_eq!(promoted, Some(alt_file.clone()));
+        assert!(expected.is_file());
+        assert!(!alt_file.exists());
+        assert_eq!(fs::read(&expected).unwrap(), b"new-webp-bytes");
+        assert_eq!(fs::read(&existing).unwrap(), b"existing-png");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_agy_generate_image_with_retry_recovers_on_second_attempt() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = RunnerTempDir::new("retry");
+        let assets_dir = tmp.path.join("assets");
+        fs::create_dir_all(&assets_dir).unwrap();
+
+        let marker = tmp.path.join("attempt_count");
+        let script = tmp.path.join("mock_agy.sh");
+        let output_path = assets_dir.join("02_facebook_main.png");
+
+        let script_body = format!(
+            r#"#!/usr/bin/env bash
+marker="{marker}"
+out="{out}"
+if [ ! -f "$marker" ]; then
+  echo "1" > "$marker"
+  echo '{{"conversation_id":"abc","status":"SUCCESS","response":"I have launched the image-generator subagent..."}}'
+  exit 0
+fi
+printf '\x89PNG\r\n\x1a\nRETRY_OK' > "$out"
+echo '{{"conversation_id":"abc","status":"SUCCESS","response":"'"$out"'"}}'
+"#,
+            marker = marker.display(),
+            out = output_path.display()
+        );
+        fs::write(&script, script_body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = MediaConfig {
+            command: script.display().to_string(),
+            model: "gemini-4-neon-medium".to_string(),
+            subagent_model: "inherit".to_string(),
+            extra_args: vec![],
+            timeout_secs: 10,
+        };
+
+        run_agy_generate_image_with_retry_delay(
+            &script,
+            &cfg,
+            &tmp.path,
+            &assets_dir,
+            "prompt",
+            &output_path,
+            Duration::from_millis(10),
+        )
+        .unwrap();
+
+        assert!(output_path.is_file());
+        assert!(marker.is_file());
+    }
 
     #[test]
     fn parse_next_pack_handles_raw_and_fenced_json() {

@@ -386,6 +386,11 @@ pub fn build_agy_image_prompt(
     format!(
         r#"Use the `image-generator` subagent (Model="{subagent_model}") to generate exactly ONE image and save the PNG file directly to `{output_path}`.
 
+CRITICAL EXECUTION RULES (MUST FOLLOW):
+1. Run `image-generator` synchronously and wait until it completely finishes and delivers its final output.
+2. NEVER launch `image-generator` and return early with messages like "Generating the image now..." or "I have launched the image-generator subagent...". Do NOT end your turn while generation is still in progress.
+3. Before replying, run a verification command (`run_command`) to confirm `{output_path}` exists and is non-empty (`test -s "{output_path}"`). If the subagent is still writing, wait/check until it completes; if it saved the image under another path or filename, copy or move (`mv` or `cp`) that PNG file directly to `{output_path}` and re-verify `test -s "{output_path}"`.
+
 Image specifications:
 - Aspect ratio: {aspect_ratio}
 - Art direction (MANDATORY): Minimalist strategic tech editorial illustration, crisp flat vector/editorial aesthetic (Stripe Press / MIT Tech Review style).
@@ -393,7 +398,7 @@ Image specifications:
 - Strict exclusions: NO "Scalario" wordmark, NO brand names, NO product logos, NO watermarks.
 {tiktok_safe}- Visual prompt: {prompt}
 
-Save the generated PNG to `{output_path}` and reply only with the final file path."#,
+Only after `test -s "{output_path}"` succeeds, reply with `{output_path}`."#,
         subagent_model = subagent_model,
         output_path = output_path.display(),
         aspect_ratio = asset.aspect_ratio,
