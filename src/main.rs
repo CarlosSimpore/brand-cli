@@ -14,10 +14,11 @@ use std::time::Duration;
 
 use crate::cli::{Cli, Commands, WatchFocus};
 use crate::runner::{
-    confirm_extract_idea, ensure_claude_available, parse_extracted_idea, parse_next_pack,
-    parse_watch_proposals, prompt_watch_selection, resolve_media_command,
-    run_agy_generate_image_with_retry, run_claude_continue_extract, run_claude_interactive,
-    run_claude_next, run_claude_watch,
+    ImageGenError, ResolvedMediaBackend, confirm_extract_idea, ensure_claude_available,
+    parse_extracted_idea, parse_next_pack, parse_watch_proposals, prompt_watch_selection,
+    resolve_media_backend, run_agy_generate_image_with_retry, run_claude_continue_extract,
+    run_claude_generate_image, run_claude_interactive, run_claude_next, run_claude_watch,
+    run_omniroute_generate_image,
 };
 use crate::storage::{
     AssetRenderStatus, BrandPaths, DraftManifest, Idea, IdeaStatus, ManifestAsset, Pillar,
@@ -26,8 +27,9 @@ use crate::storage::{
     unique_draft_dir, update_idea_status,
 };
 use crate::templates::{
-    NextInput, build_agy_image_prompt, build_idea_extraction_prompt, build_idea_system_prompt,
-    build_next_prompt, build_watch_prompt, render_post_markdown,
+    NextInput, build_agy_image_prompt, build_claude_image_prompt, build_idea_extraction_prompt,
+    build_idea_system_prompt, build_next_prompt, build_omniroute_image_prompt, build_watch_prompt,
+    render_post_markdown,
 };
 
 fn main() {
@@ -442,9 +444,9 @@ fn render_manifest_assets(
     }
 
     let media_setup = load_media_config(&paths.media)
-        .and_then(|cfg| resolve_media_command(&cfg).map(|bin| (cfg, bin)));
+        .and_then(|cfg| resolve_media_backend(&cfg).map(|backend| (cfg, backend)));
 
-    let (media_cfg, media_bin) = match media_setup {
+    let (media_cfg, backend) = match media_setup {
         Ok(pair) => pair,
         Err(err) => {
             if strict_media_setup {
@@ -470,7 +472,7 @@ fn render_manifest_assets(
         .count();
 
     let mut current_idx = 0usize;
-    let mut made_agy_call = false;
+    let mut made_call = false;
     for asset in &mut manifest.assets {
         if let Some(target_file) = only
             && asset.filename != target_file
@@ -489,31 +491,86 @@ fn render_manifest_assets(
             continue;
         }
 
-        if made_agy_call {
-            eprintln!("Pause anti rate-limit (3s)...");
-            thread::sleep(Duration::from_secs(3));
+        if made_call {
+            let pause_secs = match &backend {
+                ResolvedMediaBackend::Agy { .. } => 3,
+                ResolvedMediaBackend::Omniroute { .. } | ResolvedMediaBackend::Claude { .. } => 1,
+            };
+            eprintln!("Pause anti rate-limit ({}s)...", pause_secs);
+            thread::sleep(Duration::from_secs(pause_secs));
         }
-        made_agy_call = true;
+        made_call = true;
 
-        eprintln!(
-            "[{}/{}] Génération via {} ({}) : assets/{}...",
-            current_idx, targets_total, media_cfg.command, media_cfg.model, asset.filename
-        );
+        let result = match &backend {
+            ResolvedMediaBackend::Omniroute { curl_bin, endpoint } => {
+                eprintln!(
+                    "[{}/{}] Génération via OmniRoute ({} -> {}) : assets/{}...",
+                    current_idx, targets_total, endpoint.url, media_cfg.model, asset.filename
+                );
+                let prompt = build_omniroute_image_prompt(asset);
+                run_omniroute_generate_image(
+                    curl_bin,
+                    endpoint,
+                    &media_cfg,
+                    &prompt,
+                    &asset.aspect_ratio,
+                    &output_path,
+                )
+            }
+            ResolvedMediaBackend::Claude {
+                claude_bin,
+                mcp_tool,
+            } => {
+                eprintln!(
+                    "[{}/{}] Génération via Claude MCP ({}) : assets/{}...",
+                    current_idx, targets_total, mcp_tool, asset.filename
+                );
+                let prompt = build_claude_image_prompt(asset, &output_path);
+                run_claude_generate_image(
+                    claude_bin,
+                    mcp_tool,
+                    draft_dir,
+                    &assets_dir,
+                    &prompt,
+                    &output_path,
+                )
+            }
+            ResolvedMediaBackend::Agy { agy_bin } => {
+                eprintln!(
+                    "[{}/{}] Génération via {} ({}) : assets/{}...",
+                    current_idx,
+                    targets_total,
+                    media_cfg.command,
+                    media_cfg.effective_agy_model(),
+                    asset.filename
+                );
+                let prompt = build_agy_image_prompt(asset, &output_path, &media_cfg.subagent_model);
+                run_agy_generate_image_with_retry(
+                    agy_bin,
+                    &media_cfg,
+                    draft_dir,
+                    &assets_dir,
+                    &prompt,
+                    &output_path,
+                )
+            }
+        };
 
-        let prompt = build_agy_image_prompt(asset, &output_path, &media_cfg.subagent_model);
-        match run_agy_generate_image_with_retry(
-            &media_bin,
-            &media_cfg,
-            draft_dir,
-            &assets_dir,
-            &prompt,
-            &output_path,
-        ) {
+        match result {
             Ok(()) => {
                 asset.status = AssetRenderStatus::Ok;
                 asset.error = None;
             }
-            Err(err) => {
+            Err(ImageGenError::QuotaExhausted(msg)) => {
+                eprintln!(
+                    "Quota épuisé (429 / RESOURCE_EXHAUSTED) sur assets/{} — arrêt immédiat de la boucle de rendu : {}",
+                    asset.filename, msg
+                );
+                asset.status = AssetRenderStatus::Error;
+                asset.error = Some(msg);
+                break;
+            }
+            Err(ImageGenError::Other(err)) => {
                 let err_msg = format!("{:#}", err);
                 eprintln!(
                     "Avertissement : échec de génération pour assets/{} — {}",

@@ -104,6 +104,58 @@ pub struct Idea {
     pub source_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaProvider {
+    Omniroute,
+    Claude,
+    Agy,
+}
+
+impl MediaProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MediaProvider::Omniroute => "omniroute",
+            MediaProvider::Claude => "claude",
+            MediaProvider::Agy => "agy",
+        }
+    }
+}
+
+impl fmt::Display for MediaProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+fn default_legacy_provider() -> MediaProvider {
+    MediaProvider::Agy
+}
+
+fn default_omniroute_endpoint() -> String {
+    "/v1/images/generations".to_string()
+}
+
+fn default_api_key_env() -> Option<String> {
+    Some("ANTHROPIC_AUTH_TOKEN".to_string())
+}
+
+fn default_claude_settings_path() -> Option<String> {
+    Some("~/.claude/settings.json".to_string())
+}
+
+fn default_omniroute_model() -> String {
+    "antigravity/gemini-3.1-flash-image".to_string()
+}
+
+fn default_agy_command() -> String {
+    "agy".to_string()
+}
+
+fn default_curl_command() -> String {
+    "curl".to_string()
+}
+
 fn default_subagent_model() -> String {
     "inherit".to_string()
 }
@@ -114,14 +166,44 @@ fn default_timeout_secs() -> u64 {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MediaConfig {
-    pub command: String,
+    #[serde(default = "default_legacy_provider")]
+    pub provider: MediaProvider,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default = "default_omniroute_endpoint")]
+    pub endpoint: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default = "default_api_key_env")]
+    pub api_key_env: Option<String>,
+    #[serde(default = "default_claude_settings_path")]
+    pub claude_settings_path: Option<String>,
+    #[serde(default = "default_omniroute_model")]
     pub model: String,
+    #[serde(default = "default_agy_command")]
+    pub command: String,
+    #[serde(default)]
+    pub agy_model: Option<String>,
     #[serde(default = "default_subagent_model")]
     pub subagent_model: String,
     #[serde(default)]
     pub extra_args: Vec<String>,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
+    #[serde(default)]
+    pub claude_mcp_tool: Option<String>,
+    #[serde(default = "default_curl_command")]
+    pub curl_command: String,
+}
+
+impl MediaConfig {
+    pub fn effective_agy_model(&self) -> &str {
+        self.agy_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.model.trim())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,11 +409,24 @@ pub fn load_media_config(path: &Path) -> Result<MediaConfig> {
         .with_context(|| format!("Impossible de lire la configuration média {}", path.display()))?;
     let cfg: MediaConfig = serde_json::from_str(&raw)
         .with_context(|| format!("Configuration JSON invalide dans {}", path.display()))?;
-    if cfg.command.trim().is_empty() {
-        bail!("Champ 'command' vide dans {}", path.display());
-    }
-    if cfg.model.trim().is_empty() {
-        bail!("Champ 'model' vide dans {}", path.display());
+    match cfg.provider {
+        MediaProvider::Omniroute => {
+            if cfg.model.trim().is_empty() {
+                bail!("Champ 'model' vide dans {}", path.display());
+            }
+            if cfg.curl_command.trim().is_empty() {
+                bail!("Champ 'curl_command' vide dans {}", path.display());
+            }
+        }
+        MediaProvider::Agy => {
+            if cfg.command.trim().is_empty() {
+                bail!("Champ 'command' vide dans {}", path.display());
+            }
+            if cfg.effective_agy_model().is_empty() {
+                bail!("Champ 'agy_model' / 'model' vide dans {}", path.display());
+            }
+        }
+        MediaProvider::Claude => {}
     }
     Ok(cfg)
 }
@@ -777,8 +872,9 @@ mod tests {
         assert_eq!(report1.created_files.len(), 5);
 
         let media_cfg = load_media_config(&paths.media).unwrap();
+        assert_eq!(media_cfg.provider, MediaProvider::Omniroute);
+        assert_eq!(media_cfg.model, "antigravity/gemini-3.1-flash-image");
         assert_eq!(media_cfg.command, "agy");
-        assert!(media_cfg.model.contains("neon"));
 
         fs::write(&paths.context, "CUSTOM CONTEXT").unwrap();
         fs::write(&paths.media, r#"{"command":"custom","model":"neon"}"#).unwrap();
@@ -786,14 +882,17 @@ mod tests {
         let report2 = init_workspace(&paths, false).unwrap();
         assert_eq!(report2.kept_files.len(), 5);
         assert_eq!(fs::read_to_string(&paths.context).unwrap(), "CUSTOM CONTEXT");
-        assert_eq!(
-            load_media_config(&paths.media).unwrap().command,
-            "custom"
-        );
+        let legacy_cfg = load_media_config(&paths.media).unwrap();
+        assert_eq!(legacy_cfg.provider, MediaProvider::Agy);
+        assert_eq!(legacy_cfg.command, "custom");
+        assert_eq!(legacy_cfg.effective_agy_model(), "neon");
 
         let report3 = init_workspace(&paths, true).unwrap();
         assert_eq!(report3.overwritten_files.len(), 4);
-        assert_eq!(load_media_config(&paths.media).unwrap().command, "agy");
+        assert_eq!(
+            load_media_config(&paths.media).unwrap().provider,
+            MediaProvider::Omniroute
+        );
     }
 
     #[test]

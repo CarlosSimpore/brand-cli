@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs;
@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::storage::{
-    AssetPlatform, MediaConfig, Pillar, TikTokSegment, sanitize_asset_filename,
+    AssetPlatform, MediaConfig, MediaProvider, Pillar, TikTokSegment, sanitize_asset_filename,
 };
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -60,12 +60,169 @@ pub fn ensure_claude_available() -> Result<PathBuf> {
     )
 }
 
-pub fn resolve_media_command(media_cfg: &MediaConfig) -> Result<PathBuf> {
-    let hint = format!(
-        "Le binaire média '{}' (configuré dans ~/.brand-cli/media.json) est introuvable.",
-        media_cfg.command
-    );
-    ensure_binary_available(&media_cfg.command, &hint)
+#[derive(Debug)]
+pub enum ImageGenError {
+    QuotaExhausted(String),
+    Other(anyhow::Error),
+}
+
+impl From<anyhow::Error> for ImageGenError {
+    fn from(err: anyhow::Error) -> Self {
+        ImageGenError::Other(err)
+    }
+}
+
+impl From<std::io::Error> for ImageGenError {
+    fn from(err: std::io::Error) -> Self {
+        ImageGenError::Other(err.into())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OmnirouteEndpoint {
+    pub url: String,
+    pub auth_token: Option<String>,
+}
+
+pub enum ResolvedMediaBackend {
+    Omniroute {
+        curl_bin: PathBuf,
+        endpoint: OmnirouteEndpoint,
+    },
+    Claude {
+        claude_bin: PathBuf,
+        mcp_tool: String,
+    },
+    Agy {
+        agy_bin: PathBuf,
+    },
+}
+
+pub fn resolve_media_backend(media_cfg: &MediaConfig) -> Result<ResolvedMediaBackend> {
+    match media_cfg.provider {
+        MediaProvider::Omniroute => {
+            let curl_bin = ensure_binary_available(
+                &media_cfg.curl_command,
+                "Le binaire 'curl' est introuvable dans PATH pour appeler OmniRoute.",
+            )?;
+            let endpoint = resolve_omniroute_endpoint(media_cfg)?;
+            Ok(ResolvedMediaBackend::Omniroute { curl_bin, endpoint })
+        }
+        MediaProvider::Claude => {
+            let claude_bin = ensure_claude_available()?;
+            let mcp_tool = media_cfg
+                .claude_mcp_tool
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context(
+                    "Aucun outil MCP image configuré dans media.json ('claude_mcp_tool'). Utilisez provider: \"omniroute\" ou \"agy\".",
+                )?
+                .to_string();
+            Ok(ResolvedMediaBackend::Claude {
+                claude_bin,
+                mcp_tool,
+            })
+        }
+        MediaProvider::Agy => {
+            let hint = format!(
+                "Le binaire média '{}' (configuré dans ~/.brand-cli/media.json) est introuvable.",
+                media_cfg.command
+            );
+            let agy_bin = ensure_binary_available(&media_cfg.command, &hint)?;
+            Ok(ResolvedMediaBackend::Agy { agy_bin })
+        }
+    }
+}
+
+pub fn resolve_omniroute_endpoint(media_cfg: &MediaConfig) -> Result<OmnirouteEndpoint> {
+    let settings_env = load_claude_settings_env(media_cfg.claude_settings_path.as_deref());
+
+    let base_url = media_cfg
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            std::env::var("ANTHROPIC_BASE_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            settings_env
+                .as_ref()
+                .and_then(|env| env.get("ANTHROPIC_BASE_URL"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "http://localhost:20128".to_string());
+
+    let raw_endpoint = media_cfg.endpoint.trim();
+    let endpoint_path = if raw_endpoint.is_empty() {
+        "/v1/images/generations".to_string()
+    } else if raw_endpoint.starts_with('/') {
+        raw_endpoint.to_string()
+    } else {
+        format!("/{}", raw_endpoint)
+    };
+
+    let url = format!("{}{}", base_url.trim_end_matches('/'), endpoint_path);
+
+    let env_key_name = media_cfg
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ANTHROPIC_AUTH_TOKEN");
+
+    let auth_token = media_cfg
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            std::env::var(env_key_name)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            settings_env
+                .as_ref()
+                .and_then(|env| env.get(env_key_name))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    Ok(OmnirouteEndpoint { url, auth_token })
+}
+
+fn load_claude_settings_env(
+    settings_path: Option<&str>,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let raw_path = settings_path?.trim();
+    if raw_path.is_empty() {
+        return None;
+    }
+    let expanded = expand_tilde(raw_path)?;
+    let raw = fs::read_to_string(expanded).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("env")?.as_object().cloned()
+}
+
+fn expand_tilde(raw: &str) -> Option<PathBuf> {
+    if raw == "~" {
+        return dirs::home_dir();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return dirs::home_dir().map(|home| home.join(rest));
+    }
+    Some(PathBuf::from(raw))
 }
 
 fn ensure_binary_available(cmd_name: &str, missing_message: &str) -> Result<PathBuf> {
@@ -194,6 +351,443 @@ pub fn run_claude_next(
     extract_stdout_or_err(output, "claude -p (next)")
 }
 
+#[derive(Debug, Deserialize)]
+struct OmnirouteImageResponse {
+    #[serde(default)]
+    data: Option<Vec<OmnirouteImageItem>>,
+    #[serde(default)]
+    error: Option<OmnirouteErrorBody>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OmnirouteImageItem {
+    #[serde(default)]
+    b64_json: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OmnirouteErrorBody {
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default, rename = "type")]
+    err_type: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+}
+
+pub fn aspect_ratio_to_size(aspect_ratio: &str) -> &'static str {
+    match aspect_ratio.trim() {
+        "4:5" => "768x960",
+        "9:16" => "576x1024",
+        "16:9" => "1024x576",
+        "3:4" => "768x1024",
+        "4:3" => "1024x768",
+        _ => "1024x1024",
+    }
+}
+
+pub fn run_omniroute_generate_image(
+    curl_bin: &Path,
+    endpoint: &OmnirouteEndpoint,
+    media_cfg: &MediaConfig,
+    prompt: &str,
+    aspect_ratio: &str,
+    output_path: &Path,
+) -> std::result::Result<(), ImageGenError> {
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let size = aspect_ratio_to_size(aspect_ratio);
+    let payload = serde_json::json!({
+        "model": media_cfg.model.trim(),
+        "prompt": prompt,
+        "n": 1,
+        "aspect_ratio": aspect_ratio.trim(),
+        "size": size,
+        "response_format": "b64_json"
+    });
+    let payload_bytes = serde_json::to_vec(&payload).map_err(anyhow::Error::from)?;
+
+    let mut cmd = Command::new(curl_bin);
+    cmd.args(["-sS"])
+        .args(["--max-time", &media_cfg.timeout_secs.max(10).to_string()])
+        .args(["-w", "\n%{http_code}"])
+        .args(["-X", "POST"])
+        .arg(&endpoint.url)
+        .args(["-H", "Content-Type: application/json"]);
+
+    if let Some(token) = endpoint.auth_token.as_deref() {
+        cmd.arg("-H")
+            .arg(format!("Authorization: Bearer {}", token));
+    }
+
+    cmd.args(["--data-binary", "@-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().with_context(|| {
+        format!(
+            "Impossible de lancer {} pour contacter OmniRoute",
+            curl_bin.display()
+        )
+    })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&payload_bytes)?;
+    }
+
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.trim();
+        if let Some(quota_msg) = detect_quota_exhausted(None, msg) {
+            return Err(ImageGenError::QuotaExhausted(quota_msg));
+        }
+        return Err(ImageGenError::Other(anyhow!(
+            "curl vers OmniRoute a échoué ({}): {}",
+            output.status,
+            if msg.is_empty() { "aucun détail" } else { msg }
+        )));
+    }
+
+    let raw_out = String::from_utf8(output.stdout)
+        .context("Réponse OmniRoute non UTF-8")?;
+    let (body, http_status) = split_curl_body_and_status(&raw_out)?;
+
+    if http_status == 429 {
+        let msg = extract_omniroute_error_text(body)
+            .unwrap_or_else(|| format!("HTTP 429 ({})", snippet(body, 600)));
+        return Err(ImageGenError::QuotaExhausted(msg));
+    }
+
+    if http_status >= 400 {
+        let err_msg = extract_omniroute_error_text(body).unwrap_or_else(|| snippet(body, 800));
+        if let Some(quota_msg) = detect_quota_exhausted(Some(http_status), &err_msg) {
+            return Err(ImageGenError::QuotaExhausted(quota_msg));
+        }
+        return Err(ImageGenError::Other(anyhow!(
+            "OmniRoute HTTP {} : {}",
+            http_status,
+            err_msg
+        )));
+    }
+
+    let parsed: OmnirouteImageResponse = serde_json::from_str(body).with_context(|| {
+        format!(
+            "Réponse JSON OmniRoute invalide (HTTP {}): {}",
+            http_status,
+            snippet(body, 800)
+        )
+    })?;
+
+    if let Some(err_body) = parsed.error {
+        let formatted = format_omniroute_error(&err_body);
+        if let Some(quota_msg) = detect_quota_exhausted(Some(http_status), &formatted) {
+            return Err(ImageGenError::QuotaExhausted(quota_msg));
+        }
+        return Err(ImageGenError::Other(anyhow!("OmniRoute erreur : {}", formatted)));
+    }
+
+    let item = parsed
+        .data
+        .and_then(|mut list| list.drain(..).next())
+        .context("Réponse OmniRoute sans élément dans 'data'")?;
+
+    if let Some(b64) = item.b64_json.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let bytes = decode_base64_or_data_uri(b64)?;
+        if bytes.is_empty() {
+            return Err(ImageGenError::Other(anyhow!(
+                "Image base64 retournée par OmniRoute vide"
+            )));
+        }
+        fs::write(output_path, &bytes)?;
+        return Ok(());
+    }
+
+    if let Some(url) = item.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if url.starts_with("data:") {
+            let bytes = decode_base64_or_data_uri(url)?;
+            if bytes.is_empty() {
+                return Err(ImageGenError::Other(anyhow!(
+                    "Image data URI retournée par OmniRoute vide"
+                )));
+            }
+            fs::write(output_path, &bytes)?;
+            return Ok(());
+        }
+
+        let dl_output = Command::new(curl_bin)
+            .args(["-fsSL"])
+            .args(["--max-time", &media_cfg.timeout_secs.max(10).to_string()])
+            .arg("-o")
+            .arg(output_path)
+            .arg(url)
+            .output()?;
+
+        if !dl_output.status.success() {
+            let err_txt = String::from_utf8_lossy(&dl_output.stderr);
+            return Err(ImageGenError::Other(anyhow!(
+                "Téléchargement de l'image {} échoué : {}",
+                url,
+                err_txt.trim()
+            )));
+        }
+
+        if !output_path.is_file() || fs::metadata(output_path)?.len() == 0 {
+            return Err(ImageGenError::Other(anyhow!(
+                "Fichier image téléchargé vide : {}",
+                output_path.display()
+            )));
+        }
+        return Ok(());
+    }
+
+    Err(ImageGenError::Other(anyhow!(
+        "Réponse OmniRoute sans 'b64_json' ni 'url'"
+    )))
+}
+
+fn split_curl_body_and_status(raw: &str) -> Result<(&str, u16)> {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    let Some(idx) = trimmed.rfind('\n') else {
+        let code: u16 = trimmed.trim().parse().with_context(|| {
+            format!("Code HTTP curl illisible dans '{}'", snippet(trimmed, 200))
+        })?;
+        return Ok(("", code));
+    };
+    let body = trimmed[..idx].trim();
+    let code_str = trimmed[idx + 1..].trim();
+    let code: u16 = code_str.parse().with_context(|| {
+        format!(
+            "Code HTTP curl illisible '{}' (sortie: {})",
+            code_str,
+            snippet(trimmed, 300)
+        )
+    })?;
+    Ok((body, code))
+}
+
+fn format_omniroute_error(err: &OmnirouteErrorBody) -> String {
+    let msg = err.message.as_deref().map(str::trim).unwrap_or("");
+    let code = err.code.as_deref().map(str::trim).unwrap_or("");
+    let kind = err.err_type.as_deref().map(str::trim).unwrap_or("");
+    match (msg.is_empty(), code.is_empty(), kind.is_empty()) {
+        (false, false, _) => format!("{} [{}]", msg, code),
+        (false, true, false) => format!("{} ({})", msg, kind),
+        (false, true, true) => msg.to_string(),
+        (true, false, _) => code.to_string(),
+        (true, true, false) => kind.to_string(),
+        (true, true, true) => "erreur inconnue".to_string(),
+    }
+}
+
+fn extract_omniroute_error_text(body: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    if let Some(err_obj) = val.get("error") {
+        if let Ok(parsed) = serde_json::from_value::<OmnirouteErrorBody>(err_obj.clone()) {
+            return Some(format_omniroute_error(&parsed));
+        }
+        if let Some(s) = err_obj.as_str() {
+            return Some(s.trim().to_string());
+        }
+    }
+    val.get("message")
+        .and_then(|m| m.as_str())
+        .map(|s| s.trim().to_string())
+}
+
+pub fn detect_quota_exhausted(http_status: Option<u16>, text: &str) -> Option<String> {
+    if http_status == Some(429) {
+        let cleaned = snippet(text, 800);
+        return Some(if cleaned.is_empty() {
+            "HTTP 429 (quota épuisé)".to_string()
+        } else {
+            cleaned
+        });
+    }
+
+    let upper = text.to_ascii_uppercase();
+    if upper.contains("RESOURCE_EXHAUSTED") || has_http_429_marker(&upper) {
+        return Some(snippet(text, 800));
+    }
+
+    None
+}
+
+fn has_http_429_marker(upper: &str) -> bool {
+    if upper.trim() == "429" {
+        return true;
+    }
+    for marker in [
+        "HTTP 429",
+        "HTTP/1.1 429",
+        "HTTP/2 429",
+        "STATUS 429",
+        "STATUS=429",
+        "STATUS: 429",
+        "\"STATUS\":429",
+        "\"STATUS\": 429",
+        "CODE 429",
+        "\"CODE\":429",
+        "\"CODE\": 429",
+        "ERROR 429",
+        "(429)",
+    ] {
+        if upper.contains(marker) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn decode_base64_or_data_uri(input: &str) -> Result<Vec<u8>> {
+    let trimmed = input.trim();
+    let payload = if let Some(rest) = trimmed.strip_prefix("data:") {
+        let Some((_, b64_part)) = rest.split_once(";base64,") else {
+            bail!("Data URI sans marqueur ';base64,'");
+        };
+        b64_part
+    } else {
+        trimmed
+    };
+    decode_base64(payload)
+}
+
+pub fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !clean.len().is_multiple_of(4) {
+        bail!(
+            "Longueur base64 invalide ({} caractères, multiple de 4 requis)",
+            clean.len()
+        );
+    }
+
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for (chunk_idx, chunk) in clean.chunks_exact(4).enumerate() {
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+
+        for (i, &b) in chunk.iter().enumerate() {
+            if b == b'=' {
+                if i < 2 || (i == 2 && chunk[3] != b'=') || chunk_idx * 4 + 4 != clean.len() {
+                    bail!("Padding '=' base64 invalide");
+                }
+                pad += 1;
+                vals[i] = 0;
+            } else {
+                vals[i] = decode_b64_byte(b).ok_or_else(|| {
+                    anyhow!("Caractère base64 invalide : 0x{:02x}", b)
+                })?;
+            }
+        }
+
+        let triple = ((vals[0] as u32) << 18)
+            | ((vals[1] as u32) << 12)
+            | ((vals[2] as u32) << 6)
+            | (vals[3] as u32);
+
+        out.push(((triple >> 16) & 0xFF) as u8);
+        if pad < 2 {
+            out.push(((triple >> 8) & 0xFF) as u8);
+        }
+        if pad < 1 {
+            out.push((triple & 0xFF) as u8);
+        }
+    }
+
+    Ok(out)
+}
+
+fn decode_b64_byte(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
+}
+
+pub fn run_claude_generate_image(
+    claude_bin: &Path,
+    mcp_tool: &str,
+    working_dir: &Path,
+    assets_dir: &Path,
+    prompt: &str,
+    output_path: &Path,
+) -> std::result::Result<(), ImageGenError> {
+    fs::create_dir_all(assets_dir)?;
+    let before_files = snapshot_dir_files(assets_dir)?;
+
+    let output = Command::new(claude_bin)
+        .current_dir(working_dir)
+        .args([
+            "-p",
+            "--no-session-persistence",
+            "--allowedTools",
+            mcp_tool,
+            "--output-format",
+            "text",
+            prompt,
+        ])
+        .output()
+        .with_context(|| format!("Échec de la génération via {}", claude_bin.display()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let details = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        if let Some(quota_msg) = detect_quota_exhausted(None, details) {
+            return Err(ImageGenError::QuotaExhausted(quota_msg));
+        }
+        return Err(ImageGenError::Other(anyhow!(
+            "claude -p (image) a échoué ({}): {}",
+            output.status,
+            snippet(details, 800)
+        )));
+    }
+
+    let stdout_text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if let Some(quota_msg) = detect_quota_exhausted(None, &stdout_text) {
+        return Err(ImageGenError::QuotaExhausted(quota_msg));
+    }
+
+    let target_ready = output_path.is_file() && fs::metadata(output_path)?.len() > 0;
+    if !target_ready && let Some(found) = promote_new_image_from_dir(&before_files, assets_dir, output_path)? {
+        eprintln!(
+            "Image alternative détectée dans assets/ ({}) et renommée vers {}.",
+            found.display(),
+            output_path.display()
+        );
+    }
+
+    if !output_path.is_file() || fs::metadata(output_path)?.len() == 0 {
+        return Err(ImageGenError::Other(anyhow!(
+            "claude n'a pas créé le fichier attendu {} (réponse: {})",
+            output_path.display(),
+            snippet(&stdout_text, 800)
+        )));
+    }
+
+    Ok(())
+}
+
 pub fn run_agy_generate_image_with_retry(
     media_bin: &Path,
     media_cfg: &MediaConfig,
@@ -201,7 +795,7 @@ pub fn run_agy_generate_image_with_retry(
     assets_dir: &Path,
     prompt: &str,
     output_path: &Path,
-) -> Result<()> {
+) -> std::result::Result<(), ImageGenError> {
     run_agy_generate_image_with_retry_delay(
         media_bin,
         media_cfg,
@@ -221,7 +815,7 @@ pub fn run_agy_generate_image_with_retry_delay(
     prompt: &str,
     output_path: &Path,
     retry_delay: Duration,
-) -> Result<()> {
+) -> std::result::Result<(), ImageGenError> {
     match run_agy_generate_image(
         media_bin,
         media_cfg,
@@ -231,7 +825,8 @@ pub fn run_agy_generate_image_with_retry_delay(
         output_path,
     ) {
         Ok(()) => Ok(()),
-        Err(first_err) => {
+        Err(ImageGenError::QuotaExhausted(msg)) => Err(ImageGenError::QuotaExhausted(msg)),
+        Err(ImageGenError::Other(first_err)) => {
             eprintln!(
                 "Avertissement (1er essai échoué pour {}) : {:#}",
                 output_path
@@ -247,15 +842,25 @@ pub fn run_agy_generate_image_with_retry_delay(
                 );
                 thread::sleep(retry_delay);
             }
-            run_agy_generate_image(
+            match run_agy_generate_image(
                 media_bin,
                 media_cfg,
                 working_dir,
                 assets_dir,
                 prompt,
                 output_path,
-            )
-            .with_context(|| format!("Échec après 2 tentatives (1er essai: {:#})", first_err))
+            ) {
+                Ok(()) => Ok(()),
+                Err(ImageGenError::QuotaExhausted(msg)) => {
+                    Err(ImageGenError::QuotaExhausted(msg))
+                }
+                Err(ImageGenError::Other(second_err)) => Err(ImageGenError::Other(
+                    second_err.context(format!(
+                        "Échec après 2 tentatives (1er essai: {:#})",
+                        first_err
+                    )),
+                )),
+            }
         }
     }
 }
@@ -267,7 +872,7 @@ pub fn run_agy_generate_image(
     assets_dir: &Path,
     prompt: &str,
     output_path: &Path,
-) -> Result<()> {
+) -> std::result::Result<(), ImageGenError> {
     fs::create_dir_all(assets_dir)
         .with_context(|| format!("Impossible de créer {}", assets_dir.display()))?;
 
@@ -276,7 +881,7 @@ pub fn run_agy_generate_image(
     let mut cmd = Command::new(media_bin);
     cmd.current_dir(working_dir)
         .arg("--model")
-        .arg(&media_cfg.model)
+        .arg(media_cfg.effective_agy_model())
         .args(&media_cfg.extra_args)
         .arg("--add-dir")
         .arg(assets_dir)
@@ -301,18 +906,50 @@ pub fn run_agy_generate_image(
             if started.elapsed() >= timeout {
                 let _ = child.kill();
                 let _ = child.wait();
-                bail!(
+                return Err(ImageGenError::Other(anyhow!(
                     "Timeout après {}s lors de la génération de {}",
                     media_cfg.timeout_secs,
                     output_path.display()
-                );
+                )));
             }
             thread::sleep(Duration::from_millis(100));
         }
     }
 
     let output = child.wait_with_output()?;
-    let stdout_text = extract_stdout_or_err(output, &media_cfg.command)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let raw_details = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        let details = extract_agy_response_snippet(raw_details, 800);
+        if let Some(quota_msg) = detect_quota_exhausted(None, &details) {
+            return Err(ImageGenError::QuotaExhausted(quota_msg));
+        }
+        return Err(ImageGenError::Other(anyhow!(
+            "{} a échoué ({}): {}",
+            media_cfg.command,
+            output.status,
+            if details.is_empty() {
+                "aucun détail".to_string()
+            } else {
+                details
+            }
+        )));
+    }
+
+    let stdout_text = String::from_utf8(output.stdout)
+        .context("La sortie du sous-processus n'est pas en UTF-8 valide")?
+        .trim()
+        .to_string();
+
+    let diag = extract_agy_response_snippet(&stdout_text, 800);
+    if let Some(quota_msg) = detect_quota_exhausted(None, &diag) {
+        return Err(ImageGenError::QuotaExhausted(quota_msg));
+    }
 
     let target_ready = output_path.is_file() && fs::metadata(output_path)?.len() > 0;
     if !target_ready && let Some(found) = promote_new_image_from_dir(&before_files, assets_dir, output_path)? {
@@ -324,23 +961,21 @@ pub fn run_agy_generate_image(
     }
 
     if !output_path.is_file() {
-        let diag = extract_agy_response_snippet(&stdout_text, 800);
-        bail!(
+        return Err(ImageGenError::Other(anyhow!(
             "{} n'a pas créé le fichier attendu {} (réponse: {})",
             media_cfg.command,
             output_path.display(),
             diag
-        );
+        )));
     }
 
     let file_len = fs::metadata(output_path)?.len();
     if file_len == 0 {
-        let diag = extract_agy_response_snippet(&stdout_text, 800);
-        bail!(
+        return Err(ImageGenError::Other(anyhow!(
             "Le fichier généré {} est vide (0 octet) (réponse: {})",
             output_path.display(),
             diag
-        );
+        )));
     }
 
     Ok(())
@@ -819,11 +1454,20 @@ echo '{{"conversation_id":"abc","status":"SUCCESS","response":"'"$out"'"}}'
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
         let cfg = MediaConfig {
-            command: script.display().to_string(),
+            provider: MediaProvider::Agy,
+            base_url: None,
+            endpoint: "/v1/images/generations".to_string(),
+            api_key: None,
+            api_key_env: None,
+            claude_settings_path: None,
             model: "gemini-4-neon-medium".to_string(),
+            command: script.display().to_string(),
+            agy_model: Some("gemini-4-neon-medium".to_string()),
             subagent_model: "inherit".to_string(),
             extra_args: vec![],
             timeout_secs: 10,
+            claude_mcp_tool: None,
+            curl_command: "curl".to_string(),
         };
 
         run_agy_generate_image_with_retry_delay(
@@ -839,6 +1483,155 @@ echo '{{"conversation_id":"abc","status":"SUCCESS","response":"'"$out"'"}}'
 
         assert!(output_path.is_file());
         assert!(marker.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_agy_generate_image_with_retry_fast_fails_on_resource_exhausted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = RunnerTempDir::new("agy-429");
+        let assets_dir = tmp.path.join("assets");
+        fs::create_dir_all(&assets_dir).unwrap();
+
+        let count_file = tmp.path.join("calls");
+        let script = tmp.path.join("mock_agy_429.sh");
+        let output_path = assets_dir.join("01.png");
+
+        let script_body = format!(
+            r#"#!/usr/bin/env bash
+echo "x" >> "{count_file}"
+echo '{{"conversation_id":"abc","status":"ERROR","response":"HTTP 429 RESOURCE_EXHAUSTED: quota resets in 45m"}}'
+"#,
+            count_file = count_file.display()
+        );
+        fs::write(&script, script_body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = MediaConfig {
+            provider: MediaProvider::Agy,
+            base_url: None,
+            endpoint: "/v1/images/generations".to_string(),
+            api_key: None,
+            api_key_env: None,
+            claude_settings_path: None,
+            model: "gemini-4-neon-medium".to_string(),
+            command: script.display().to_string(),
+            agy_model: None,
+            subagent_model: "inherit".to_string(),
+            extra_args: vec![],
+            timeout_secs: 10,
+            claude_mcp_tool: None,
+            curl_command: "curl".to_string(),
+        };
+
+        let err = run_agy_generate_image_with_retry_delay(
+            &script,
+            &cfg,
+            &tmp.path,
+            &assets_dir,
+            "prompt",
+            &output_path,
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, ImageGenError::QuotaExhausted(_)));
+        // Ne doit avoir été appelé qu'une seule fois (pas de retry sur 429/RESOURCE_EXHAUSTED)
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn decode_base64_and_data_uri_works_correctly() {
+        assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello");
+        assert_eq!(
+            decode_base64_or_data_uri("data:image/png;base64, iVBO\nRw== ").unwrap(),
+            vec![0x89, 0x50, 0x4E, 0x47]
+        );
+        assert!(decode_base64("abc").is_err());
+        assert!(decode_base64("@@@@").is_err());
+    }
+
+    #[test]
+    fn detect_quota_exhausted_handles_429_and_resource_exhausted() {
+        assert!(detect_quota_exhausted(Some(429), "rate limited").is_some());
+        assert!(
+            detect_quota_exhausted(
+                Some(503),
+                r#"{"error":{"message":"Quota RESOURCE_EXHAUSTED, reset in 2h"}}"#
+            )
+            .is_some()
+        );
+        assert!(detect_quota_exhausted(Some(500), "internal error 500").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_omniroute_generate_image_decodes_b64_and_fast_fails_on_429() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = RunnerTempDir::new("omniroute");
+        let curl_ok = tmp.path.join("mock_curl_ok.sh");
+        let output_ok = tmp.path.join("assets/01_li.png");
+
+        // "iVBORw0KGgo=" decodes to "\x89PNG\r\n\x1a\n"
+        fs::write(
+            &curl_ok,
+            "#!/usr/bin/env bash\ncat >/dev/null\nprintf '{\"created\":1,\"data\":[{\"b64_json\":\"iVBORw0KGgo=\"}]}\\n200'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&curl_ok, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = MediaConfig {
+            provider: MediaProvider::Omniroute,
+            base_url: Some("http://localhost:20128".to_string()),
+            endpoint: "/v1/images/generations".to_string(),
+            api_key: Some("test-token".to_string()),
+            api_key_env: None,
+            claude_settings_path: None,
+            model: "antigravity/gemini-3.1-flash-image".to_string(),
+            command: "agy".to_string(),
+            agy_model: None,
+            subagent_model: "inherit".to_string(),
+            extra_args: vec![],
+            timeout_secs: 10,
+            claude_mcp_tool: None,
+            curl_command: curl_ok.display().to_string(),
+        };
+
+        let endpoint = resolve_omniroute_endpoint(&cfg).unwrap();
+        assert_eq!(endpoint.url, "http://localhost:20128/v1/images/generations");
+        assert_eq!(endpoint.auth_token.as_deref(), Some("test-token"));
+
+        run_omniroute_generate_image(&curl_ok, &endpoint, &cfg, "prompt", "4:5", &output_ok)
+            .unwrap();
+        assert_eq!(fs::read(&output_ok).unwrap(), b"\x89PNG\r\n\x1a\n");
+
+        let curl_429 = tmp.path.join("mock_curl_429.sh");
+        let output_429 = tmp.path.join("assets/02_fb.png");
+        fs::write(
+            &curl_429,
+            "#!/usr/bin/env bash\ncat >/dev/null\nprintf '{\"error\":{\"message\":\"RESOURCE_EXHAUSTED: resets in 1h\",\"code\":\"rate_limit\"}}\\n429'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&curl_429, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = run_omniroute_generate_image(
+            &curl_429,
+            &endpoint,
+            &cfg,
+            "prompt",
+            "4:5",
+            &output_429,
+        )
+        .unwrap_err();
+        match err {
+            ImageGenError::QuotaExhausted(msg) => {
+                assert!(msg.contains("RESOURCE_EXHAUSTED"));
+            }
+            ImageGenError::Other(e) => panic!("Expected QuotaExhausted, got Other: {:#}", e),
+        }
+        assert!(!output_429.exists());
     }
 
     #[test]

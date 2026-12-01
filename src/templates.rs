@@ -70,13 +70,20 @@ pub const DEFAULT_WATCH_MD: &str = r#"# Axes de Veille Éditoriale
 "#;
 
 pub const DEFAULT_MEDIA_JSON: &str = r#"{
+  "provider": "omniroute",
+  "base_url": "http://localhost:20128",
+  "endpoint": "/v1/images/generations",
+  "api_key_env": "ANTHROPIC_AUTH_TOKEN",
+  "claude_settings_path": "~/.claude/settings.json",
+  "model": "antigravity/gemini-3.1-flash-image",
   "command": "agy",
-  "model": "gemini-4-neon-medium",
+  "agy_model": "gemini-4-neon-medium",
   "subagent_model": "inherit",
   "extra_args": [
     "--dangerously-skip-permissions"
   ],
-  "timeout_secs": 180
+  "timeout_secs": 180,
+  "claude_mcp_tool": ""
 }
 "#;
 
@@ -369,6 +376,45 @@ Retourne STRICTEMENT un seul objet JSON valide (sans texte introductif ni commen
         rules = rules.trim(),
         idea_block = idea_block,
         source_instruction = source_instruction,
+    )
+}
+
+pub fn build_omniroute_image_prompt(asset: &ManifestAsset) -> String {
+    let tiktok_safe = if asset.aspect_ratio.trim() == "9:16" {
+        " Keep generous clean uncluttered negative space along the bottom 25% and right 20% edges (TikTok UI safe zone), avoid overloaded text."
+    } else {
+        ""
+    };
+
+    format!(
+        "{prompt} — Art direction: minimalist strategic tech editorial illustration, crisp flat geometric style (Stripe Press / MIT Tech Review), deep midnight navy blue background (#0B132B), crisp off-white elements (#F8FAFC), warm amber gold accents (#F59E0B). Strictly NO Scalario wordmark, NO brand names, NO product logos, NO watermarks.{tiktok_safe}",
+        prompt = asset.prompt.trim(),
+        tiktok_safe = tiktok_safe
+    )
+}
+
+pub fn build_claude_image_prompt(asset: &ManifestAsset, output_path: &Path) -> String {
+    let tiktok_safe = if asset.aspect_ratio.trim() == "9:16" {
+        "- TikTok 9:16 framing: leave clean uncluttered negative space on the bottom 25% and right 20% edge, no overloaded text.\n"
+    } else {
+        ""
+    };
+
+    format!(
+        r#"Generate exactly ONE PNG image using your available image generation MCP tool and save the resulting PNG file directly to `{output_path}`.
+
+Image specifications:
+- Aspect ratio: {aspect_ratio}
+- Art direction: Minimalist strategic tech editorial illustration, crisp flat vector aesthetic (Stripe Press / MIT Tech Review).
+- Palette: deep midnight navy blue background (#0B132B), off-white elements (#F8FAFC), amber gold accents (#F59E0B).
+- Exclusions: NO "Scalario" wordmark, NO brand names, NO product logos, NO watermarks.
+{tiktok_safe}- Visual prompt: {prompt}
+
+Save the PNG to `{output_path}` and reply only with `{output_path}`."#,
+        output_path = output_path.display(),
+        aspect_ratio = asset.aspect_ratio,
+        tiktok_safe = tiktok_safe,
+        prompt = asset.prompt.trim(),
     )
 }
 
