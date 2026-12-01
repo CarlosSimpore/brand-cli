@@ -1,0 +1,5 @@
+/target/
+.claude/
+**/*.rs.bk
+*.swp
+.DS_Store
